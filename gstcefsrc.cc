@@ -73,6 +73,12 @@ GST_DEBUG_CATEGORY_STATIC (cef_console_debug);
  * clock that doesn't match), and won't set the latency. */
 #define AUDIO_LATENCY_MAX (GST_SECOND)
 
+/* How much longer than the reported latency a frame or audio packet may wait
+ * for gst_cef_src_create() before it is discarded. This only has to keep the
+ * queues from growing without bound once nothing drains them, so it is
+ * generous enough for a short downstream stall to lose nothing. */
+#define QUEUE_TRIM_HEADROOM (500 * GST_MSECOND)
+
 using CefStatus = enum : guint8 {
   // CEF was either unloaded successfully or not yet loaded.
   CEF_STATUS_NOT_LOADED = 0U,
@@ -249,6 +255,35 @@ class MessageHandler : public CefMessageRouterBrowserSide::Handler {
   DISALLOW_COPY_AND_ASSIGN(MessageHandler);
 };
 
+/* The latency of one video frame or of the audio, whichever is longer. */
+static GstClockTime
+gst_cef_src_get_latency (GstCefSrc * src)
+{
+  GstClockTime latency = 0;
+
+  if (src->fps_n)
+    latency = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+  GST_OBJECT_LOCK (src);
+  latency = MAX (latency, src->audio_latency);
+  GST_OBJECT_UNLOCK (src);
+
+  return latency;
+}
+
+/* The oldest PTS still worth keeping queued, or 0 if that can't be told. */
+static GstClockTime
+gst_cef_src_get_trim_threshold (GstCefSrc * src)
+{
+  GstClockTime now = gst_element_get_current_running_time (GST_ELEMENT (src));
+  GstClockTime max_age = gst_cef_src_get_latency (src) + QUEUE_TRIM_HEADROOM;
+
+  if (!GST_CLOCK_TIME_IS_VALID (now) || now < max_age)
+    return 0;
+
+  return now - max_age;
+}
+
 class RenderHandler : public CefRenderHandler
 {
   public:
@@ -289,7 +324,20 @@ class RenderHandler : public CefRenderHandler
 
       GST_BUFFER_PTS (new_buffer) = gst_pts;
 
+      GstClockTime threshold = gst_cef_src_get_trim_threshold (src);
+
       g_mutex_lock (&src->queue_lock);
+      /* A frame painted before there was a clock has no PTS, and counts as old
+       * once a later one has a threshold to compare against. */
+      while (threshold > 0 && !gst_queue_array_is_empty (src->queue)) {
+        GstBuffer *head = (GstBuffer *) gst_queue_array_peek_head (src->queue);
+
+        if (GST_BUFFER_PTS_IS_VALID (head) && GST_BUFFER_PTS (head) >= threshold)
+          break;
+
+        GST_DEBUG_OBJECT (src, "dropping stale frame");
+        gst_buffer_unref ((GstBuffer *) gst_queue_array_pop_head (src->queue));
+      }
       gst_queue_array_push_tail (src->queue, new_buffer);
       GST_LOG_OBJECT (src, "frame buffer queue len: %u", gst_queue_array_get_length(src->queue));
       g_cond_signal (&src->queue_cond);
@@ -432,12 +480,26 @@ class AudioHandler : public CefAudioHandler
       }
     }
 
+    GstClockTime threshold = gst_cef_src_get_trim_threshold (src);
+
     g_mutex_lock (&src->queue_lock);
 
     GST_BUFFER_DURATION (buf) = gst_util_uint64_scale (frames, GST_SECOND, mRate);
 
     if (!src->audio_buffers) {
       src->audio_buffers = gst_buffer_list_new();
+    }
+
+    /* Trimmed here and not only in OnPaint, which a page that isn't changing
+     * doesn't call. */
+    guint n_stale = 0;
+    while (n_stale < gst_buffer_list_length (src->audio_buffers) &&
+        GST_BUFFER_PTS (gst_buffer_list_get (src->audio_buffers, n_stale)) <
+        threshold)
+      n_stale++;
+    if (n_stale > 0) {
+      GST_DEBUG_OBJECT (src, "dropping %u stale audio buffers", n_stale);
+      gst_buffer_list_remove (src->audio_buffers, 0, n_stale);
     }
 
     gst_buffer_list_add (src->audio_buffers, buf);
@@ -1232,11 +1294,8 @@ gst_cef_src_query (GstBaseSrc * base_src, GstQuery * query)
       GstClockTime latency;
 
       if (src->fps_n) {
-        latency = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
         // FIXME: latency should be the time between CEF frame generation and gst create
-        GST_OBJECT_LOCK (src);
-        latency = MAX (latency, src->audio_latency);
-        GST_OBJECT_UNLOCK (src);
+        latency = gst_cef_src_get_latency (src);
         GST_DEBUG_OBJECT (src, "Reporting latency: %" GST_TIME_FORMAT, GST_TIME_ARGS (latency));
         gst_query_set_latency (query, TRUE, latency, GST_CLOCK_TIME_NONE);
       }
