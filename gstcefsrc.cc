@@ -255,20 +255,18 @@ class MessageHandler : public CefMessageRouterBrowserSide::Handler {
   DISALLOW_COPY_AND_ASSIGN(MessageHandler);
 };
 
-/* The latency of one video frame or of the audio, whichever is longer. */
-static GstClockTime
-gst_cef_src_get_latency (GstCefSrc * src)
+/* Recalculates src->latency, the latency of one video frame or of the audio,
+ * whichever is longer. Call with the object lock held whenever fps_n, fps_d or
+ * audio_latency changes. */
+static void
+gst_cef_src_update_latency (GstCefSrc * src)
 {
   GstClockTime latency = 0;
 
   if (src->fps_n)
     latency = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
 
-  GST_OBJECT_LOCK (src);
-  latency = MAX (latency, src->audio_latency);
-  GST_OBJECT_UNLOCK (src);
-
-  return latency;
+  src->latency = MAX (latency, src->audio_latency);
 }
 
 /* The oldest PTS still worth keeping queued, or 0 if that can't be told. */
@@ -276,7 +274,11 @@ static GstClockTime
 gst_cef_src_get_trim_threshold (GstCefSrc * src)
 {
   GstClockTime now = gst_element_get_current_running_time (GST_ELEMENT (src));
-  GstClockTime max_age = gst_cef_src_get_latency (src) + QUEUE_TRIM_HEADROOM;
+  GstClockTime max_age;
+
+  GST_OBJECT_LOCK (src);
+  max_age = src->latency + QUEUE_TRIM_HEADROOM;
+  GST_OBJECT_UNLOCK (src);
 
   if (!GST_CLOCK_TIME_IS_VALID (now) || now < max_age)
     return 0;
@@ -316,23 +318,27 @@ class RenderHandler : public CefRenderHandler
         return;
       }
 
-      new_buffer = gst_buffer_new_allocate (NULL, src->width * src->height * 4, NULL);
-      gst_buffer_fill (new_buffer, 0, buffer, w * h * 4);
-
       // running time
       GstClockTime gst_pts = gst_element_get_current_running_time (GST_ELEMENT (src));
+
+      if (!GST_CLOCK_TIME_IS_VALID (gst_pts)) {
+        GST_LOG_OBJECT (src, "Discarding frame painted before there is a clock");
+        return;
+      }
+
+      new_buffer = gst_buffer_new_allocate (NULL, src->width * src->height * 4, NULL);
+      gst_buffer_fill (new_buffer, 0, buffer, w * h * 4);
 
       GST_BUFFER_PTS (new_buffer) = gst_pts;
 
       GstClockTime threshold = gst_cef_src_get_trim_threshold (src);
 
       g_mutex_lock (&src->queue_lock);
-      /* A frame painted before there was a clock has no PTS, and counts as old
-       * once a later one has a threshold to compare against. */
       while (threshold > 0 && !gst_queue_array_is_empty (src->queue)) {
         GstBuffer *head = (GstBuffer *) gst_queue_array_peek_head (src->queue);
 
-        if (GST_BUFFER_PTS_IS_VALID (head) && GST_BUFFER_PTS (head) >= threshold)
+        g_assert (GST_BUFFER_PTS_IS_VALID (head));
+        if (GST_BUFFER_PTS (head) >= threshold)
           break;
 
         GST_DEBUG_OBJECT (src, "dropping stale frame");
@@ -469,6 +475,7 @@ class AudioHandler : public CefAudioHandler
         latency = src->audio_latency =
             MAX ((GstClockTime) delay + AUDIO_LATENCY_HEADROOM,
             src->audio_latency + AUDIO_LATENCY_HEADROOM);
+      gst_cef_src_update_latency (src);
       GST_OBJECT_UNLOCK (src);
 
       if (GST_CLOCK_TIME_IS_VALID (latency)) {
@@ -490,8 +497,6 @@ class AudioHandler : public CefAudioHandler
       src->audio_buffers = gst_buffer_list_new();
     }
 
-    /* Trimmed here and not only in OnPaint, which a page that isn't changing
-     * doesn't call. */
     guint n_stale = 0;
     while (n_stale < gst_buffer_list_length (src->audio_buffers) &&
         GST_BUFFER_PTS (gst_buffer_list_get (src->audio_buffers, n_stale)) <
@@ -1178,6 +1183,7 @@ gst_cef_src_start(GstBaseSrc *base_src)
 
   GST_OBJECT_LOCK (src);
   src->audio_latency = src->min_audio_latency;
+  gst_cef_src_update_latency (src);
   GST_OBJECT_UNLOCK (src);
 
   /* Make sure CEF is initialized before posting a task */
@@ -1295,7 +1301,9 @@ gst_cef_src_query (GstBaseSrc * base_src, GstQuery * query)
 
       if (src->fps_n) {
         // FIXME: latency should be the time between CEF frame generation and gst create
-        latency = gst_cef_src_get_latency (src);
+        GST_OBJECT_LOCK (src);
+        latency = src->latency;
+        GST_OBJECT_UNLOCK (src);
         GST_DEBUG_OBJECT (src, "Reporting latency: %" GST_TIME_FORMAT, GST_TIME_ARGS (latency));
         gst_query_set_latency (query, TRUE, latency, GST_CLOCK_TIME_NONE);
       }
@@ -1465,8 +1473,11 @@ gst_cef_src_set_property (GObject * object, guint prop_id, const GValue * value,
       break;
     }
     case PROP_MAX_VIDEO_FRAMERATE:
+      GST_OBJECT_LOCK (src);
       src->fps_n = gst_value_get_fraction_numerator (value);
       src->fps_d = gst_value_get_fraction_denominator (value);
+      gst_cef_src_update_latency (src);
+      GST_OBJECT_UNLOCK (src);
       break;
     case PROP_UNPREMULTIPLY:
       GST_OBJECT_LOCK (src);
@@ -1591,6 +1602,7 @@ gst_cef_src_init (GstCefSrc * src)
   gst_queue_array_set_clear_func (src->queue, (GDestroyNotify) gst_buffer_unref);
   src->min_audio_latency = DEFAULT_AUDIO_LATENCY;
   src->audio_latency = DEFAULT_AUDIO_LATENCY;
+  gst_cef_src_update_latency (src);
 }
 
 static void

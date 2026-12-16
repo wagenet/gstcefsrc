@@ -76,6 +76,7 @@ struct _GstCefSrc {
   gboolean downstream_demuxer;
   GstClockTime min_audio_latency; //under object lock
   GstClockTime audio_latency; //under object lock
+  GstClockTime latency; //under object lock, see gst_cef_src_update_latency
 };
 
 struct _GstCefSrcClass {
